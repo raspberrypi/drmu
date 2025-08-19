@@ -1,4 +1,12 @@
+#ifndef _DRMU_DRMPRIME_OUT_H
+#define _DRMU_DRMPRIME_OUT_H
+
 #include <libavutil/rational.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 struct drmprime_video_env_s;
 typedef struct drmprime_video_env_s drmprime_video_env_t;
@@ -19,6 +27,7 @@ int drmprime_video_modeset(drmprime_video_env_t *dve, int w, int h, const AVRati
 void drmprime_video_set_window_pos(drmprime_video_env_t *de, const unsigned int x, const unsigned int y);
 void drmprime_video_set_window_size(drmprime_video_env_t *de, const unsigned int w, const unsigned int h);
 void drmprime_video_set_window_zpos(drmprime_video_env_t *de, const unsigned int z);
+void drmprime_video_set_sync(drmprime_video_env_t *de, const bool wants_prod);
 
 void drmprime_out_size(drmprime_out_env_t * const dpo, unsigned int *pW, unsigned int *pH);
 
@@ -36,3 +45,8 @@ void drmprime_out_runticker_stop(drmprime_out_env_t * const dpo);
 void drmprime_out_runcube_start(drmprime_out_env_t * const dpo);
 void drmprime_out_runcube_stop(drmprime_out_env_t * const dpo);
 
+#ifdef __cplusplus
+}
+#endif
+
+#endif

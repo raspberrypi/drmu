@@ -805,6 +805,39 @@ bo_free_fd(drmu_bo_t * const bo)
     free(bo);
 }
 
+void *
+drmu_bo_mmap(const drmu_bo_t * const bo, const size_t length, const int prot, const int flags)
+{
+    void * map_ptr = NULL;
+
+    if (bo != NULL) {
+        struct drm_mode_map_dumb map_dumb = { .handle = bo->handle };
+        drmu_env_t * const du = bo->du;
+        int rv;
+
+        if ((rv = drmu_ioctl(du, DRM_IOCTL_MODE_MAP_DUMB, &map_dumb)) != 0)
+        {
+            drmu_err(du, "%s: map dumb failed: %s", __func__, strerror(-rv));
+            return NULL;
+        }
+
+        // Avoid having to test for MAP_FAILED when testing for mapped/unmapped
+        if ((map_ptr = mmap(NULL, length, prot, flags,
+                            drmu_fd(du), map_dumb.offset)) == MAP_FAILED) {
+            drmu_err(du, "%s: mmap failed (size=%#zx, fd=%d, off=%#"PRIx64"): %s", __func__,
+                     length, drmu_fd(du), map_dumb.offset, strerror(errno));
+            return NULL;
+        }
+    }
+
+    return map_ptr;
+}
+
+uint32_t
+drmu_bo_handle(const drmu_bo_t * const bo)
+{
+    return bo == NULL ? 0 : bo->handle;
+}
 
 void
 drmu_bo_unref(drmu_bo_t ** const ppbo)
@@ -989,13 +1022,17 @@ typedef struct drmu_fb_s {
     drmu_rect_t active;     // Area that was asked for inside the buffer; pixels
     drmu_rect_t crop;       // Cropping inside that; fractional pels (16.16, 16.16)
 
-    int buf_fd;
+    struct {
+        int fd;
 
-    void * map_ptr;
-    size_t map_size;
-    size_t map_pitch;
+        drmu_bo_t * bo;
 
-    drmu_bo_t * bo_list[4];
+        void * map_ptr;
+        size_t map_size;
+        size_t map_pitch;
+    } objects[4];
+
+    int8_t layer_obj[4];
 
     drmu_color_encoding_t color_encoding; // Assumed to be constant strings that don't need freeing
     drmu_color_range_t    color_range;
@@ -1067,14 +1104,14 @@ drmu_fb_int_free(drmu_fb_t * const dfb)
     if (dfb->fb.fb_id != 0)
         drmu_ioctl(du, DRM_IOCTL_MODE_RMFB, &dfb->fb.fb_id);
 
-    if (dfb->map_ptr != NULL && dfb->map_ptr != MAP_FAILED)
-        munmap(dfb->map_ptr, dfb->map_size);
+    for (i = 0; i != 4; ++i) {
+        if (dfb->objects[i].map_ptr != NULL)
+            munmap(dfb->objects[i].map_ptr, dfb->objects[i].map_size);
+        drmu_bo_unref(&dfb->objects[i].bo);
+        if (dfb->objects[i].fd != -1)
+            close(dfb->objects[i].fd);
+    }
 
-    for (i = 0; i != 4; ++i)
-        drmu_bo_unref(dfb->bo_list + i);
-
-    if (dfb->buf_fd != -1)
-        close(dfb->buf_fd);
 
     // Call on_delete last so we have stopped using anything that might be
     // freed by it
@@ -1160,6 +1197,9 @@ drmu_fb_pitch2(const drmu_fb_t *const dfb, const unsigned int layer)
         const uint64_t m = dfb->fb.modifier[layer];
         const uint64_t s2 = fourcc_mod_broadcom_param(m);
 
+        if (m == DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(0))
+            return layer == 0 ? dfb->fb.height : dfb->fb.height / 2;
+
         // No good masks to check modifier so check if we convert back it matches
         if (m != 0 && m != DRM_FORMAT_MOD_INVALID &&
             DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(s2) == m)
@@ -1171,13 +1211,26 @@ drmu_fb_pitch2(const drmu_fb_t *const dfb, const unsigned int layer)
 void *
 drmu_fb_data(const drmu_fb_t *const dfb, const unsigned int layer)
 {
-    return (layer >= 4 || dfb->map_ptr == NULL) ? NULL : (uint8_t * )dfb->map_ptr + dfb->fb.offsets[layer];
+    int obj_idx;
+    if (layer >= 4)
+        return NULL;
+    obj_idx = dfb->layer_obj[layer];
+    if (obj_idx < 0)
+        return NULL;
+    return (dfb->objects[obj_idx].map_ptr == NULL) ? NULL :
+        (uint8_t * )dfb->objects[obj_idx].map_ptr + dfb->fb.offsets[layer];
 }
 
 drmu_bo_t *
 drmu_fb_bo(const drmu_fb_t * const dfb, const unsigned int layer)
 {
-    return (layer >= 4) ? NULL : dfb->bo_list[layer];
+    int obj_idx;
+    if (layer >= 4)
+        return NULL;
+    obj_idx = dfb->layer_obj[layer];
+    if (obj_idx < 0)
+        return NULL;
+    return dfb->objects[obj_idx].bo;
 }
 
 uint32_t
@@ -1258,29 +1311,30 @@ drmu_fb_int_on_delete_set(drmu_fb_t *const dfb, drmu_fb_on_delete_fn fn, void * 
 }
 
 void
-drmu_fb_int_bo_set(drmu_fb_t *const dfb, unsigned int i, drmu_bo_t * const bo)
+drmu_fb_int_bo_set(drmu_fb_t *const dfb, const unsigned int obj_idx, drmu_bo_t * const bo)
 {
-    dfb->bo_list[i] = bo;
+    dfb->objects[obj_idx].bo = bo;
 }
 
 void
-drmu_fb_int_fd_set(drmu_fb_t *const dfb, const int fd)
+drmu_fb_int_fd_set(drmu_fb_t *const dfb, const unsigned int obj_idx, const int fd)
 {
-    dfb->buf_fd = fd;
+    dfb->objects[obj_idx].fd = fd;
 }
 
 void
-drmu_fb_int_mmap_set(drmu_fb_t *const dfb, void * const buf, const size_t size, const size_t pitch)
+drmu_fb_int_mmap_set(drmu_fb_t *const dfb, const unsigned int obj_idx, void * const buf, const size_t size, const size_t pitch)
 {
-    dfb->map_ptr = buf;
-    dfb->map_size = size;
-    dfb->map_pitch = pitch;
+    dfb->objects[obj_idx].map_ptr = buf;
+    dfb->objects[obj_idx].map_size = size;
+    dfb->objects[obj_idx].map_pitch = pitch;
 }
 
 void
 drmu_fb_int_layer_mod_set(drmu_fb_t *const dfb, unsigned int i, unsigned int obj_idx, uint32_t pitch, uint32_t offset, uint64_t modifier)
 {
-    dfb->fb.handles[i] = dfb->bo_list[obj_idx]->handle;
+    dfb->layer_obj[i] = obj_idx;
+    dfb->fb.handles[i] = drmu_bo_handle(dfb->objects[obj_idx].bo);
     dfb->fb.pitches[i] = pitch;
     dfb->fb.offsets[i] = offset;
     // We should be able to have "invalid" modifiers and not set the flag
@@ -1371,7 +1425,10 @@ drmu_fb_int_alloc(drmu_env_t * const du)
 
     dfb->du = du;
     dfb->chroma_siting = DRMU_CHROMA_SITING_UNSPECIFIED;
-    dfb->buf_fd = -1;
+    for (unsigned int i = 0; i != 4; ++i)
+        dfb->objects[i].fd = -1;
+    for (unsigned int i = 0; i != 4; ++i)
+        dfb->layer_obj[i] = -1;
     dfb->fence_fd = -1;
     return dfb;
 }
@@ -1398,17 +1455,20 @@ drmu_fb_modifier(const drmu_fb_t * const dfb, const unsigned int plane)
 static int
 fb_sync(drmu_fb_t * const dfb, unsigned int flags)
 {
-    struct dma_buf_sync sync = {
-        .flags = flags
-    };
-    if (dfb->buf_fd == -1 || dfb->map_ptr == NULL)
-        return 0;
-    while (ioctl(dfb->buf_fd, DMA_BUF_IOCTL_SYNC, &sync) == -1) {
-        const int err = errno;
-        if (errno == EINTR)
-            continue;
-        drmu_debug(dfb->du, "%s: ioctl failed: flags=%#x\n", __func__, flags);
-        return -err;
+    unsigned int i;
+    for (i = 0; i != 4; ++i) {
+        if (dfb->objects[i].fd != -1 && dfb->objects[i].map_ptr != NULL) {
+            struct dma_buf_sync sync = {
+                .flags = flags
+            };
+            while (ioctl(dfb->objects[i].fd, DMA_BUF_IOCTL_SYNC, &sync) == -1) {
+                const int err = errno;
+                if (errno == EINTR)
+                    continue;
+                drmu_debug(dfb->du, "%s: ioctl failed: flags=%#x\n", __func__, flags);
+                return -err;
+            }
+        }
     }
     return 0;
 }
@@ -1471,41 +1531,16 @@ fb_total_height(const drmu_fb_t * const dfb, const unsigned int h)
     return t;
 }
 
-static void
-fb_pitches_set_mod(drmu_fb_t * const dfb, uint64_t mod)
-{
-    const drmu_fmt_info_t *const f = dfb->fmt_info;
-    const uint32_t pitch0 = dfb->map_pitch * drmu_fmt_info_wdiv(f, 0);
-    const uint32_t h = drmu_fb_height(dfb);
-    const unsigned int c = drmu_fmt_info_plane_count(f);
-    uint32_t t = 0;
-    unsigned int i;
-
-    // This should be true for anything we've allocated
-    if (mod == DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(0)) {
-        // Cope with the joy that is sand
-        mod = DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(h * 3/2);
-        drmu_fb_int_layer_mod_set(dfb, 0, 0, dfb->map_pitch, 0, mod);
-        drmu_fb_int_layer_mod_set(dfb, 1, 0, dfb->map_pitch, h * 128, mod);
-        return;
-    }
-
-    for (i = 0; i != c; ++i) {
-        const unsigned int wdiv = drmu_fmt_info_wdiv(f, i);
-        drmu_fb_int_layer_mod_set(dfb, i, 0, pitch0 / wdiv, t, mod);
-        t += (pitch0 * h) / (drmu_fmt_info_hdiv(f, i) * wdiv);
-    }
-}
-
 drmu_fb_t *
-drmu_fb_new_dumb_mod(drmu_env_t * const du, uint32_t w, uint32_t h,
-                     const uint32_t format, const uint64_t mod)
+drmu_fb_new_dumb_multi(drmu_env_t * const du, uint32_t w, uint32_t h,
+                     const uint32_t format, const uint64_t mod, const bool multi)
 {
     drmu_fb_t * const dfb = drmu_fb_int_alloc(du);
     uint32_t bpp;
-    int rv;
     uint32_t w2;
     const uint32_t s30_cw = 128 / 4 * 3;
+    unsigned int plane_count;
+    const drmu_fmt_info_t * f;
 
     if (dfb == NULL) {
         drmu_err(du, "%s: Alloc failure", __func__);
@@ -1531,53 +1566,65 @@ drmu_fb_new_dumb_mod(drmu_env_t * const du, uint32_t w, uint32_t h,
         goto fail;
     }
 
-    {
-        struct drm_mode_create_dumb dumb = {
-            .height = fb_total_height(dfb, (h + 1) & ~1),
-            .width = ((w2 + 31) & ~31) / drmu_fmt_info_wdiv(dfb->fmt_info, 0),
-            .bpp = bpp
-        };
+    f = drmu_fb_format_info_get(dfb);
+    plane_count = !multi ? 1 : drmu_fmt_info_plane_count(f);
 
-        drmu_bo_t * bo = drmu_bo_new_dumb(du, &dumb);
-        if (bo == NULL)
-            goto fail;
-        drmu_fb_int_bo_set(dfb, 0, bo);
-
-        dfb->map_pitch = dumb.pitch;
-        dfb->map_size = (size_t)dumb.size;
-    }
-
-    {
-        struct drm_mode_map_dumb map_dumb = {
-            .handle = dfb->bo_list[0]->handle
-        };
+    for (unsigned int i = 0; i != plane_count; ++i) {
+        const unsigned int wdiv = drmu_fmt_info_wdiv(f, i);
+        const unsigned int hdiv = drmu_fmt_info_hdiv(f, i);
+        drmu_bo_t * bo;
         void * map_ptr;
 
-        if ((rv = drmu_ioctl(du, DRM_IOCTL_MODE_MAP_DUMB, &map_dumb)) != 0)
-        {
-            drmu_err(du, "%s: map dumb failed: %s", __func__, strerror(-rv));
-            goto fail;
+        struct drm_mode_create_dumb dumb = {
+            .bpp = bpp,
+        };
+
+        if (!multi) {
+            dumb.height = fb_total_height(dfb, (h + 1) & ~1);
+            dumb.width = ((w2 + 31) & ~31) / wdiv;
+        }
+        else {
+            dumb.height = (h + hdiv - 1) / hdiv;
+            dumb.width = (w + wdiv - 1) / wdiv;
         }
 
-        // Avoid having to test for MAP_FAILED when testing for mapped/unmapped
-        if ((map_ptr = mmap(NULL, dfb->map_size,
-                            PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
-                            drmu_fd(du), map_dumb.offset)) == MAP_FAILED) {
-            drmu_err(du, "%s: mmap failed (size=%zd, fd=%d, off=%#"PRIx64"): %s", __func__,
-                     dfb->map_size, drmu_fd(du), map_dumb.offset, strerror(errno));
+        if ((bo = drmu_bo_new_dumb(du, &dumb)) == NULL)
             goto fail;
-        }
+        drmu_fb_int_bo_set(dfb, i, bo);
 
-        dfb->map_ptr = map_ptr;
+        if ((map_ptr = drmu_bo_mmap(bo, (size_t)dumb.size,
+                               PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE)) == NULL)
+            goto fail;
+        drmu_fb_int_mmap_set(dfb, i, map_ptr, (size_t)dumb.size, dumb.pitch);
+
+        if (multi) {
+            drmu_fb_int_layer_mod_set(dfb, i, i, dumb.pitch, 0, mod);
+        }
+        else if (mod == DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(0)) {
+            // Cope with the joy that is legacy sand
+            const uint64_t sand1_mod = DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(h * 3/2);
+            drmu_fb_int_layer_mod_set(dfb, 0, 0, dumb.pitch, 0, sand1_mod);
+            drmu_fb_int_layer_mod_set(dfb, 1, 0, dumb.pitch, h * 128, sand1_mod);
+        }
+        else {
+            const uint32_t pitch0 = dumb.pitch * wdiv;
+            const unsigned int c = drmu_fmt_info_plane_count(f);
+            uint32_t t = 0;
+
+            // This should be true for anything we've allocated
+            for (unsigned int layer = 0; layer != c; ++layer) {
+                const unsigned int wdiv2 = drmu_fmt_info_wdiv(f, layer);
+                drmu_fb_int_layer_mod_set(dfb, layer, 0, pitch0 / wdiv2, t, mod);
+                t += (pitch0 * h) / (drmu_fmt_info_hdiv(f, layer) * wdiv2);
+            }
+        }
     }
-
-    fb_pitches_set_mod(dfb, mod);
 
     if (drmu_fb_int_make(dfb))
         goto fail;
 
-    drmu_debug(du, "Create dumb %p %s %dx%d / %dx%d size: %zd", dfb,
-               drmu_log_fourcc(format), dfb->fb.width, dfb->fb.height, dfb->active.w, dfb->active.h, dfb->map_size);
+//    drmu_debug(du, "Create dumb %p %s %dx%d / %dx%d size: %zd", dfb,
+//               drmu_log_fourcc(format), dfb->fb.width, dfb->fb.height, dfb->active.w, dfb->active.h, dfb->map_size);
     return dfb;
 
 fail:
@@ -1586,9 +1633,16 @@ fail:
 }
 
 drmu_fb_t *
+drmu_fb_new_dumb_mod(drmu_env_t * const du, uint32_t w, uint32_t h,
+                     const uint32_t format, const uint64_t mod)
+{
+    return drmu_fb_new_dumb_multi(du, w, h, format, mod, false);
+}
+
+drmu_fb_t *
 drmu_fb_new_dumb(drmu_env_t * const du, uint32_t w, uint32_t h, const uint32_t format)
 {
-    return drmu_fb_new_dumb_mod(du, w, h, format, DRM_FORMAT_MOD_LINEAR);
+    return drmu_fb_new_dumb_multi(du, w, h, format, DRM_FORMAT_MOD_LINEAR, false);
 }
 
 bool
@@ -1978,6 +2032,38 @@ drmu_atomic_props_add_save(drmu_atomic_t * const da, const uint32_t objid, const
 
 //----------------------------------------------------------------------------
 //
+// Rotation util
+
+static void
+rotation_make_array(drmu_prop_bitmask_t * const pid, uint64_t values[8])
+{
+    uint64_t r0;
+
+    memset(values, 0, sizeof(values[0]) * 8);
+    if (pid == NULL)
+        return;
+
+    r0 = drmu_prop_bitmask_value(pid, "rotate-0");
+    if (r0 != 0) {
+        values[DRMU_ROTATION_0] = r0;
+        // Flips MUST be combined with a rotate
+        if ((values[DRMU_ROTATION_X_FLIP] = drmu_prop_bitmask_value(pid, "reflect-x")) != 0)
+            values[DRMU_ROTATION_X_FLIP] |= r0;
+        if ((values[DRMU_ROTATION_Y_FLIP] = drmu_prop_bitmask_value(pid, "reflect-y")) != 0)
+            values[DRMU_ROTATION_Y_FLIP] |= r0;
+        // Transpose counts as a Flip
+        if ((values[DRMU_ROTATION_TRANSPOSE] = drmu_prop_bitmask_value(pid, "transpose")) != 0)
+            values[DRMU_ROTATION_TRANSPOSE] |= r0;
+    }
+    values[DRMU_ROTATION_180] = drmu_prop_bitmask_value(pid, "rotate-180");
+    if (!values[DRMU_ROTATION_180] && values[DRMU_ROTATION_X_FLIP] && values[DRMU_ROTATION_Y_FLIP])
+        values[DRMU_ROTATION_180] = values[DRMU_ROTATION_X_FLIP] | values[DRMU_ROTATION_Y_FLIP];
+    values[DRMU_ROTATION_90] = drmu_prop_bitmask_value(pid, "rotate-90");
+    values[DRMU_ROTATION_270] = drmu_prop_bitmask_value(pid, "rotate-270");
+}
+
+//----------------------------------------------------------------------------
+//
 // CRTC fns
 
 typedef struct drmu_crtc_s {
@@ -2336,12 +2422,14 @@ struct drmu_conn_s {
         drmu_prop_range_t * max_bpc;
         drmu_prop_enum_t * colorspace;
         drmu_prop_enum_t * broadcast_rgb;
+        drmu_prop_bitmask_t * rotation;
         uint32_t hdr_output_metadata;
         uint32_t writeback_out_fence_ptr;
         uint32_t writeback_fb_id;
         uint32_t writeback_pixel_formats;
     } pid;
 
+    uint64_t rot_vals[8];
     drmu_blob_t * hdr_metadata_blob;
 
     char name[32];
@@ -2406,6 +2494,22 @@ int
 drmu_atomic_conn_add_crtc(drmu_atomic_t * const da, drmu_conn_t * const dn, drmu_crtc_t * const dc)
 {
     return drmu_atomic_add_prop_object(da, dn->pid.crtc_id, drmu_crtc_id(dc));
+}
+
+bool
+drmu_conn_has_rotation(drmu_conn_t * const dn, const unsigned int rotation)
+{
+    return rotation < 8 && dn != NULL &&
+        (dn->rot_vals[rotation] != 0 ||
+            (!dn->pid.rotation && rotation == DRMU_ROTATION_0));
+}
+
+int
+drmu_atomic_conn_add_rotation(drmu_atomic_t * const da, drmu_conn_t * const dn, const unsigned int rotation)
+{
+    return !drmu_conn_has_rotation(dn, rotation) ? -EINVAL :
+        !dn->pid.rotation ? 0 : // Must be rotation_0 here
+            drmu_atomic_add_prop_bitmask(da, dn->conn.connector_id, dn->pid.rotation, dn->rot_vals[rotation]);
 }
 
 int
@@ -2580,12 +2684,14 @@ conn_init(drmu_env_t * const du, drmu_conn_t * const dn, unsigned int conn_idx, 
         dn->pid.max_bpc             = drmu_prop_range_new(du, props_name_to_id(props, "max bpc"));
         dn->pid.colorspace          = drmu_prop_enum_new(du, props_name_to_id(props, "Colorspace"));
         dn->pid.broadcast_rgb       = drmu_prop_enum_new(du, props_name_to_id(props, "Broadcast RGB"));
+        dn->pid.rotation            = drmu_prop_bitmask_new(du, props_name_to_id(props, "rotation"));
         dn->pid.hdr_output_metadata = props_name_to_id(props, "HDR_OUTPUT_METADATA");
         dn->pid.writeback_fb_id     = props_name_to_id(props, "WRITEBACK_FB_ID");
         dn->pid.writeback_out_fence_ptr = props_name_to_id(props, "WRITEBACK_OUT_FENCE_PTR");
         dn->pid.writeback_pixel_formats = props_name_to_id(props, "WRITEBACK_PIXEL_FORMATS");  // Blob of fourccs (no modifier info)
-
         props_free(props);
+
+        rotation_make_array(dn->pid.rotation, dn->rot_vals);
     }
 
     return 0;
@@ -2740,7 +2846,7 @@ int
 drmu_atomic_plane_add_rotation(struct drmu_atomic_s * const da, const drmu_plane_t * const dp, const int rot)
 {
     if (!dp->pid.rotation)
-        return rot == DRMU_PLANE_ROTATION_0 ? 0 : -EINVAL;
+        return rot == DRMU_ROTATION_0 ? 0 : -EINVAL;
     if (rot < 0 || rot >= 8 || !dp->rot_vals[rot])
         return -EINVAL;
     return drmu_atomic_add_prop_bitmask(da, dp->plane.plane_id, dp->pid.rotation, dp->rot_vals[rot]);
@@ -3017,17 +3123,7 @@ plane_init(drmu_env_t * const du, drmu_plane_t * const dp, const uint32_t plane_
     dp->pid.chroma_siting_v  = drmu_prop_range_new(du, props_name_to_id(props, "CHROMA_SITING_V"));
     dp->pid.zpos             = drmu_prop_range_new(du, props_name_to_id(props, "zpos"));
 
-    dp->rot_vals[DRMU_PLANE_ROTATION_0] = drmu_prop_bitmask_value(dp->pid.rotation, "rotate-0");
-    if (dp->rot_vals[DRMU_PLANE_ROTATION_0]) {
-        // Flips MUST be combined with a rotate
-        if ((dp->rot_vals[DRMU_PLANE_ROTATION_X_FLIP] = drmu_prop_bitmask_value(dp->pid.rotation, "reflect-x")) != 0)
-            dp->rot_vals[DRMU_PLANE_ROTATION_X_FLIP] |= dp->rot_vals[DRMU_PLANE_ROTATION_0];
-        if ((dp->rot_vals[DRMU_PLANE_ROTATION_Y_FLIP] = drmu_prop_bitmask_value(dp->pid.rotation, "reflect-y")) != 0)
-            dp->rot_vals[DRMU_PLANE_ROTATION_Y_FLIP] |= dp->rot_vals[DRMU_PLANE_ROTATION_0];
-    }
-    dp->rot_vals[DRMU_PLANE_ROTATION_180] = drmu_prop_bitmask_value(dp->pid.rotation, "rotate-180");
-    if (!dp->rot_vals[DRMU_PLANE_ROTATION_180] && dp->rot_vals[DRMU_PLANE_ROTATION_X_FLIP] && dp->rot_vals[DRMU_PLANE_ROTATION_Y_FLIP])
-        dp->rot_vals[DRMU_PLANE_ROTATION_180] = dp->rot_vals[DRMU_PLANE_ROTATION_X_FLIP] | dp->rot_vals[DRMU_PLANE_ROTATION_Y_FLIP];
+    rotation_make_array(dp->pid.rotation, dp->rot_vals);
 
     {
         const drmu_propinfo_t * const pinfo = props_name_to_propinfo(props, "type");

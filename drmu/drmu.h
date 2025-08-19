@@ -129,6 +129,15 @@ struct drm_mode_create_dumb;
 // if flags are 0 then RDWR | CLOEXEC will be used
 int drmu_bo_export_fd(drmu_bo_t * bo, uint32_t flags);
 
+// Map a BO.
+// Size isn't saved in the BO so must be given here
+// Returns NULL on failure unlike system mmap
+// Mapping isn't held by the BO, must be umapped by user
+void * drmu_bo_mmap(const drmu_bo_t * const bo, const size_t length, const int prot, const int flags);
+
+// Get BO handle
+uint32_t drmu_bo_handle(const drmu_bo_t * const bo);
+
 void drmu_bo_unref(drmu_bo_t ** const ppbo);
 drmu_bo_t * drmu_bo_ref(drmu_bo_t * const bo);
 drmu_bo_t * drmu_bo_new_fd(drmu_env_t *const du, const int fd);
@@ -157,6 +166,8 @@ uint32_t drmu_fb_pixel_format(const drmu_fb_t * const dfb);
 uint64_t drmu_fb_modifier(const drmu_fb_t * const dfb, const unsigned int plane);
 drmu_fb_t * drmu_fb_new_dumb(drmu_env_t * const du, uint32_t w, uint32_t h, const uint32_t format);
 drmu_fb_t * drmu_fb_new_dumb_mod(drmu_env_t * const du, uint32_t w, uint32_t h, const uint32_t format, const uint64_t mod);
+drmu_fb_t * drmu_fb_new_dumb_multi(drmu_env_t * const du, uint32_t w, uint32_t h,
+                     const uint32_t format, const uint64_t mod, const bool multi);
 drmu_fb_t * drmu_fb_realloc_dumb(drmu_env_t * const du, drmu_fb_t * dfb, uint32_t w, uint32_t h, const uint32_t format);
 drmu_fb_t * drmu_fb_realloc_dumb_mod(drmu_env_t * const du, drmu_fb_t * dfb, uint32_t w, uint32_t h, const uint32_t format, const uint64_t mod);
 // Try to reset geometry to these values
@@ -232,11 +243,11 @@ static inline bool drmu_broadcast_rgb_is_set(const drmu_broadcast_rgb_t x) {retu
 void drmu_fb_color_set(drmu_fb_t *const dfb, const drmu_color_encoding_t enc, const drmu_color_range_t range, const drmu_colorspace_t space);
 void drmu_fb_chroma_siting_set(drmu_fb_t *const dfb, const drmu_chroma_siting_t siting);
 void drmu_fb_int_on_delete_set(drmu_fb_t *const dfb, drmu_fb_on_delete_fn fn, void * v);
-void drmu_fb_int_bo_set(drmu_fb_t *const dfb, unsigned int i, drmu_bo_t * const bo);
+void drmu_fb_int_bo_set(drmu_fb_t *const dfb, const unsigned int obj_idx, drmu_bo_t * const bo);
 void drmu_fb_int_layer_set(drmu_fb_t *const dfb, unsigned int i, unsigned int obj_idx, uint32_t pitch, uint32_t offset);
 void drmu_fb_int_layer_mod_set(drmu_fb_t *const dfb, unsigned int i, unsigned int obj_idx, uint32_t pitch, uint32_t offset, uint64_t modifier);
-void drmu_fb_int_fd_set(drmu_fb_t *const dfb, const int fd);
-void drmu_fb_int_mmap_set(drmu_fb_t *const dfb, void * const buf, const size_t size, const size_t pitch);
+void drmu_fb_int_fd_set(drmu_fb_t *const dfb, const unsigned int obj_idx, const int fd);
+void drmu_fb_int_mmap_set(drmu_fb_t *const dfb, const unsigned int obj_idx, void * const buf, const size_t size, const size_t pitch);
 drmu_isset_t drmu_fb_hdr_metadata_isset(const drmu_fb_t *const dfb);
 const struct hdr_output_metadata * drmu_fb_hdr_metadata_get(const drmu_fb_t *const dfb);
 drmu_broadcast_rgb_t drmu_color_range_to_broadcast_rgb(const drmu_color_range_t range);
@@ -332,6 +343,11 @@ int drmu_atomic_conn_add_crtc(struct drmu_atomic_s * const da, drmu_conn_t * con
 // Neither makes sense without the other so do together
 int drmu_atomic_conn_add_writeback_fb(struct drmu_atomic_s * const da, drmu_conn_t * const dn, drmu_fb_t * const dfb);
 
+// Connector might support some rotations - true if given rotation supported
+bool drmu_conn_has_rotation(drmu_conn_t * const dn, const unsigned int rotation);
+
+// Add rotation to connector
+int drmu_atomic_conn_add_rotation(struct drmu_atomic_s * const da, drmu_conn_t * const dn, const unsigned int rotation);
 
 const struct drm_mode_modeinfo * drmu_conn_modeinfo(const drmu_conn_t * const dn, const int mode_id);
 drmu_mode_simple_params_t drmu_conn_mode_simple_params(const drmu_conn_t * const dn, const int mode_id);
@@ -381,15 +397,15 @@ int drmu_atomic_plane_add_alpha(struct drmu_atomic_s * const da, const drmu_plan
 int drmu_atomic_plane_add_zpos(struct drmu_atomic_s * const da, const drmu_plane_t * const dp, const int zpos);
 
 // X, Y & TRANSPOSE can be ORed to get all others
-#define DRMU_PLANE_ROTATION_0                   0
-#define DRMU_PLANE_ROTATION_X_FLIP              1
-#define DRMU_PLANE_ROTATION_Y_FLIP              2
-#define DRMU_PLANE_ROTATION_180                 3
+#define DRMU_ROTATION_0                   0
+#define DRMU_ROTATION_X_FLIP              1
+#define DRMU_ROTATION_Y_FLIP              2
+#define DRMU_ROTATION_180                 3
 // *** These don't exist on Pi - no inherent transpose
-#define DRMU_PLANE_ROTATION_TRANSPOSE           4
-#define DRMU_PLANE_ROTATION_90                  5  // Rotate 90 clockwise
-#define DRMU_PLANE_ROTATION_270                 6  // Rotate 90 anti-cockwise
-#define DRMU_PLANE_ROTATION_180_TRANSPOSE       7  // Rotate 180 & transpose
+#define DRMU_ROTATION_TRANSPOSE           4
+#define DRMU_ROTATION_90                  5  // Rotate 90 clockwise
+#define DRMU_ROTATION_270                 6  // Rotate 90 anti-cockwise
+#define DRMU_ROTATION_180_TRANSPOSE       7  // Rotate 180 & transpose
 int drmu_atomic_plane_add_rotation(struct drmu_atomic_s * const da, const drmu_plane_t * const dp, const int rot);
 
 int drmu_atomic_plane_add_chroma_siting(struct drmu_atomic_s * const da, const drmu_plane_t * const dp, const drmu_chroma_siting_t siting);

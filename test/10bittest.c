@@ -34,6 +34,7 @@
 #include "drmu.h"
 #include "drmu_log.h"
 #include "drmu_output.h"
+#include "drmu_scan.h"
 #include "drmu_util.h"
 #include <drm_fourcc.h>
 
@@ -284,23 +285,28 @@ drmu_log_stderr_cb(void * v, enum drmu_log_level_e level, const char * fmt, va_l
 static void
 usage()
 {
-    printf("Usage: 10bittest [-M <module>] [-P <pixfmt>] [-g|-p|-f <y>,<u>,<v>] [-y] [-8] [-c <colourspace>] [-v] [<w>x<h>][@<hz>]\n\n"
+    printf("Usage: 10bittest [-M <module>] [-P <pixfmt>] [-g|-p|-f <y>,<u>,<v>] [-y] [-8]\n"
+           "                 [-C <conn name>] [-c <colourspace>] [-v] [<w>x<h>][@<hz>]\n\n"
            "-g  grey blocks only, otherwise colour stripes\n"
            "-p  pinstripes\n"
            "-f  solid a, b, c 10-bit values\n"
            "-s  colour siting\n"
            "-F  make siting patch .5 pixel smaller\n"
            "-y  Use YUV plane (same vals as for RGB - no conv)\n"
+           "-m  Use multiple buffers when constructing the (YUV) FB\n"
            "-e  YUV encoding (only for -y) 609, 709, 2020 (default)\n"
            "-r  YUV range full, limited (default)\n"
            "-R  Broadcast RGB: auto, full (default), limited\n"
            "    if -r set then defaults to that\n"
+           "-C  Use connection name\n"
            "-c  set con colorspace to (string) <colourspace>\n"
            "-8  keep max_bpc 8\n"
            "-P  pixel format fourcc\n"
            "-M  drm module name, default: " DRM_MODULE "\n"
+           "-T  if using writeback transpose the result through the connector"
            "-v  verbose\n"
            "-w  write to writeback rather than screen, then writen to wb.rgb\n"
+           "-W  as -w but display the result onscreen too"
            "\n"
            "Hit return to exit\n"
            "\n"
@@ -324,6 +330,7 @@ int main(int argc, char *argv[])
     uint32_t p1fmt = DRM_FORMAT_ABGR2101010;
     uint64_t p1mod = DRM_FORMAT_MOD_LINEAR;
     const char * drm_device = DRM_MODULE;
+    const char * conn_name = NULL;
     drmu_mode_simple_params_t mp = {0};
     drmu_colorspace_t colorspace = DRMU_COLORSPACE_BT2020_RGB;
     drmu_color_encoding_t encoding = DRMU_COLOR_ENCODING_BT2020;
@@ -339,6 +346,10 @@ int main(int argc, char *argv[])
     bool hi_bpc = true;
     bool dofrac = false;
     bool try_writeback = false;
+    bool show_writeback = false;
+    bool transpose = false;
+    bool multi = false;
+    bool conn_added = false;
     int verbose = 0;
     int c;
     uint64_t fillval = p16val(~0U, 0x8000, 0x8000, 0x8000);
@@ -346,8 +357,11 @@ int main(int argc, char *argv[])
     unsigned int p16_stride = 0;
     int rv;
 
-    while ((c = getopt(argc, argv, "8c:e:f:FgpM:P:r:R:svwy")) != -1) {
+    while ((c = getopt(argc, argv, "8C:c:e:f:FgpM:mP:r:R:sTvwWy")) != -1) {
         switch (c) {
+            case 'C':
+                conn_name = optarg;
+                break;
             case 'c':
                 colorspace = optarg;
                 break;
@@ -370,6 +384,9 @@ int main(int argc, char *argv[])
                 break;
             case 'M':
                 drm_device = optarg;
+                break;
+            case 'm':
+                multi = true;
                 break;
             case 'p':
                 fill_pin = true;
@@ -410,6 +427,9 @@ int main(int argc, char *argv[])
             case 's':
                 test_siting = true;
                 break;
+            case 'T':
+                transpose = true;
+                break;
             case 'F':
                 dofrac = true;
                 break;
@@ -428,6 +448,9 @@ int main(int argc, char *argv[])
             case '8':
                 hi_bpc = false;
                 break;
+            case 'W':
+                show_writeback = true;
+                /* FALLTHROUGH */
             case 'w':
                 try_writeback = true;
                 break;
@@ -461,7 +484,12 @@ int main(int argc, char *argv[])
             .v = NULL,
             .max_level = verbose ? DRMU_LOG_LEVEL_ALL : DRMU_LOG_LEVEL_INFO
         };
-        if (
+        if (conn_name) {
+            if (drmu_scan_output(conn_name, &log, &du, &dout) != 0)
+                goto fail;
+            conn_added = true;
+        }
+        else if (
 #if HAS_WAYLEASE
             (du = drmu_env_new_waylease(&log)) == NULL &&
 #endif
@@ -476,7 +504,7 @@ int main(int argc, char *argv[])
 
     da = drmu_atomic_new(du);
 
-    if ((dout = drmu_output_new(du)) == NULL)
+    if (!conn_added && (dout = drmu_output_new(du)) == NULL)
         goto fail;
 
     drmu_output_max_bpc_allow(dout, true);
@@ -488,7 +516,7 @@ int main(int argc, char *argv[])
             goto fail;
         }
     }
-    else {
+    else if (!conn_added) {
         if (drmu_output_add_output2(dout, NULL, DRMU_OUTPUT_FLAG_ADD_DISCONNECTED) != 0)
             goto fail;
     }
@@ -498,19 +526,32 @@ int main(int argc, char *argv[])
     drmu_output_max_bpc_allow(dout, hi_bpc);
 
     if (try_writeback) {
+        unsigned int rot = transpose ? DRMU_ROTATION_TRANSPOSE : DRMU_ROTATION_0;
+
         if (!mp.width || !mp.height) {
             mp.width = 1920;
             mp.height = 1080;
         }
-        printf("Try writeback %dx%d\n", mp.width, mp.height);
+        printf("Try writeback %dx%d%s\n", mp.width, mp.height, !transpose ? "" : " transposed");
+
+        if (!drmu_conn_has_rotation(dn, rot)) {
+            printf("Rotation not supported by connector\n");
+            goto fail;
+        }
 
         if ((fb_out = drmu_fb_new_dumb(du, mp.width, mp.height, DRM_FORMAT_ARGB8888)) == NULL) {
             printf("Failed to create fb-out\n");
             goto fail;
         }
-        if (drmu_atomic_output_add_writeback_fb(da, dout, fb_out) != 0) {
+        if (drmu_atomic_output_add_writeback_fb_rotate(da, dout, fb_out, rot) != 0) {
             printf("Failed to add writeback fb\n");
             goto fail;
+        }
+
+        if (transpose) {
+            unsigned int t = mp.width;
+            mp.width = mp.height;
+            mp.height = t;
         }
     }
     else if (!mode_req) {
@@ -573,7 +614,7 @@ int main(int argc, char *argv[])
         goto fail;
     }
 
-    if ((fb1 = drmu_fb_new_dumb_mod(du, mp.width, mp.height, p1fmt, p1mod)) == NULL) {
+    if ((fb1 = drmu_fb_new_dumb_multi(du, mp.width, mp.height, p1fmt, p1mod, multi)) == NULL) {
         fprintf(stderr, "Cannot make dumb for %s\n", drmu_log_fourcc(p1fmt));
         goto fail;
     }
@@ -656,6 +697,8 @@ int main(int argc, char *argv[])
             drmu_atomic_dump_lvl(da, DRMU_LOG_LEVEL_DEBUG);
             goto fail;
         }
+        drmu_atomic_unref(&da);
+
         rv = drmu_fb_out_fence_wait(fb_out, 1000);
         if (rv == 1) {
             printf("Waited OK for writeback\n");
@@ -673,9 +716,25 @@ int main(int argc, char *argv[])
             fwrite(drmu_fb_data(fb_out, 0), drmu_fb_pitch(fb_out, 0), drmu_fb_height(fb_out), f);
             fclose(f);
         }
-        // *** Test fb contents
+
+        // *** Test fb contents - this is a bit primative
+        if (show_writeback)
+        {
+            drmu_output_t * dout2;
+            drmu_plane_t * p2;
+            if ((dout2 = drmu_output_new(du)) == NULL)
+                goto fail;
+            da = drmu_atomic_new(du);
+            if (drmu_output_add_output2(dout, NULL, DRMU_OUTPUT_FLAG_ADD_DISCONNECTED) != 0)
+                goto fail;
+            if ((p2 = drmu_output_plane_ref_format(dout, 0, drmu_fb_pixel_format(fb_out), drmu_fb_modifier(fb_out, 0))) == NULL)
+                goto fail;
+            drmu_atomic_plane_add_fb(da, p2, fb_out, drmu_rect_wh(drmu_fb_width(fb_out), drmu_fb_height(fb_out)));
+            printf("Output w/h = %dx%d\n", drmu_fb_width(fb_out), drmu_fb_height(fb_out));
+        }
     }
-    else {
+
+    if (da) {
         drmu_atomic_queue(&da);
         getchar();
     }
